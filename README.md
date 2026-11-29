@@ -196,7 +196,9 @@ again to act on the fresh state — and the status bar flashes a notice.
 Pressing `A` appends every completed task to a sibling `done.txt` and
 removes them from the working file (atomically: `done.txt` is written
 before the originals are dropped). `a` toggles the archive view so you
-can browse, un-archive, or permanently delete past tasks.
+can browse, un-archive, or permanently delete past tasks. Archiving and
+unarchiving reset undo history: `u` can undo later edits, but cannot undo a
+move between the live file and the archive.
 
 ## Command-line interface
 

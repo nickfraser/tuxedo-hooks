@@ -203,7 +203,7 @@ impl Store {
             let _ = todo::write_atomic(&self.archive.path, &previous_archive_body);
             return ArchiveOutcome::Error(StoreError::Write(e));
         }
-        self.push_history();
+        self.history.clear();
         let count = to_move.len();
         self.tasks = remaining;
         self.last_disk = remaining_body;
@@ -247,11 +247,12 @@ impl Store {
         }
         self.archive.tasks = new_archive;
         self.archive.last_disk = archive_body;
-        self.push_history();
         self.tasks.push(task);
-        if let Err(e) = self.persist_with_hook(crate::hooks::HookEvent::Unarchive) {
+        if let Err(e) = self.persist() {
             return UnarchiveOutcome::Error(e);
         }
+        self.history.clear();
+        self.post_commit(crate::hooks::HookEvent::Unarchive);
         UnarchiveOutcome::Unarchived
     }
 
@@ -365,6 +366,69 @@ mod tests {
     fn archive_nothing_when_no_completed() {
         let mut store = build_store("a\nb\n");
         assert!(matches!(store.archive_completed(), ArchiveOutcome::Nothing));
+    }
+
+    #[test]
+    fn undo_cannot_restore_archived_rows_to_the_live_file() {
+        use crate::core::{AddOutcome, UndoOutcome};
+
+        let dir = dir_for("archive-undo");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        let completed = "x 2026-05-05 2026-05-01 Water plants due:2026-05-05 rec:1d\n\
+                         x 2026-05-05 2026-05-01 Submit receipt\n";
+        std::fs::write(&todo_path, completed).unwrap();
+        let mut store = Store::open_sync(todo_path.clone(), completed.into(), "2026-05-06".into());
+        assert!(matches!(
+            store.add_finalized("keep"),
+            AddOutcome::Added { .. }
+        ));
+        assert!(matches!(
+            store.archive_completed(),
+            ArchiveOutcome::Archived { count: 2 }
+        ));
+        assert!(matches!(store.undo(), UndoOutcome::Nothing));
+        assert!(matches!(store.archive_completed(), ArchiveOutcome::Nothing));
+        assert_eq!(std::fs::read_to_string(&done_path).unwrap(), completed);
+        assert_eq!(
+            std::fs::read_to_string(&todo_path).unwrap(),
+            "2026-05-06 keep\n"
+        );
+
+        assert!(matches!(
+            store.add_finalized("undo me"),
+            AddOutcome::Added { .. }
+        ));
+        assert!(matches!(store.undo(), UndoOutcome::Undone));
+        assert_eq!(
+            std::fs::read_to_string(&todo_path).unwrap(),
+            "2026-05-06 keep\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_cannot_remove_an_unarchived_task() {
+        use crate::core::{AddOutcome, UndoOutcome};
+
+        let dir = dir_for("unarchive-undo");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        std::fs::write(&todo_path, "").unwrap();
+        std::fs::write(&done_path, "x 2026-05-05 2026-05-01 reopened\n").unwrap();
+        let mut store = Store::open_sync(todo_path.clone(), "".into(), "2026-05-06".into());
+        assert!(matches!(
+            store.add_finalized("keep"),
+            AddOutcome::Added { .. }
+        ));
+        assert!(matches!(store.unarchive(0), UnarchiveOutcome::Unarchived));
+        assert!(matches!(store.undo(), UndoOutcome::Nothing));
+        assert_eq!(std::fs::read_to_string(&done_path).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(&todo_path).unwrap(),
+            "2026-05-06 keep\n2026-05-01 reopened\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
