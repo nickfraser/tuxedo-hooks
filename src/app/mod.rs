@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use crate::config::Config;
 use crate::core::Store;
 use crate::core::outcome::{DrainReport, Reconcile};
+use crate::hooks::HookRefresh;
 use crate::note;
 use crate::serve::{self, ShareInfo};
 use crate::theme::{self, Theme};
@@ -584,7 +585,11 @@ impl App {
     /// rebuild the visible cache and move the cursor to follow that task.
     pub(crate) fn after_mutation(&mut self, follow_abs: usize) {
         self.recompute_visible();
-        self.follow_cursor(follow_abs);
+        if self.store.hook_invalidated_live_indices() {
+            self.clamp_cursor();
+        } else {
+            self.follow_cursor(follow_abs);
+        }
     }
 
     /// Handle a store reconcile that reloaded the file from disk: reset
@@ -635,9 +640,27 @@ impl App {
         }
     }
 
-    /// Consume post-commit reports and display a hook failure warning.
-    pub fn apply_hook_reports(&mut self) {
+    /// Consume post-commit reports and return whether row positions may be stale.
+    pub fn apply_hook_reports(&mut self) -> bool {
         let reports = self.store.take_hook_reports();
+        let invalidated = reports.iter().any(|report| {
+            report.live != HookRefresh::Unchanged || report.archive != HookRefresh::Unchanged
+        });
+        if invalidated {
+            if matches!(
+                self.mode,
+                Mode::Visual | Mode::PromptProject | Mode::PromptContext
+            ) || self.selection.editing().is_some()
+            {
+                self.mode = Mode::Normal;
+                self.draft_clear();
+            }
+            self.chord.clear();
+            self.selection.clear();
+            self.selection.exit_edit();
+            self.recompute_visible();
+            self.clamp_cursor();
+        }
         let failures: Vec<String> = reports
             .iter()
             .filter(|report| report.failed())
@@ -648,6 +671,7 @@ impl App {
             1 => self.flash(failures.into_iter().next().expect("one failure")),
             count => self.flash(format!("{count} post-commit hooks failed")),
         }
+        invalidated
     }
 
     /// Apply a freshly loaded [`Config`] at runtime — used by the hot-reload
@@ -679,7 +703,46 @@ impl App {
         }
         let report = self.store.drain_inbox();
         self.apply_drain(report);
-        self.apply_hook_reports();
-        matches!(reconcile, Reconcile::Unchanged)
+        let invalidated = self.apply_hook_reports();
+        matches!(reconcile, Reconcile::Unchanged) && !invalidated
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::hooks::{HookConfig, write_test_hook};
+
+    #[test]
+    fn hook_rewrite_clears_tui_selection_and_clamps_cursor() {
+        let dir = test_support::test_path();
+        std::fs::create_dir(&dir).expect("create test directory");
+        let todo_path = dir.join("todo.txt");
+        let live = "first\nsecond\nthird\n";
+        std::fs::write(&todo_path, live).expect("seed tasks");
+        let cfg = Config {
+            hooks: HookConfig {
+                after_mutation: Some(write_test_hook(
+                    &dir,
+                    "printf 'replacement\\n' > \"$TUXEDO_HOOKS_TODO_FILE\"",
+                )),
+            },
+            ..Config::default()
+        };
+        let mut app = App::new(todo_path, live.into(), "2026-05-06".into(), cfg);
+        app.cursor = 2;
+        app.selection.toggle(2);
+        app.mode = Mode::Visual;
+
+        app.cycle_priority(2);
+        assert!(app.apply_hook_reports());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.selection.is_empty());
+        assert_eq!(app.cursor, 0);
+        assert_eq!(
+            app.cur_task().expect("cursor on replacement row").raw,
+            "replacement"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -220,12 +220,12 @@ fn cmd_add(store: &mut Store, pos: &[String], json: bool) -> i32 {
         return usage("add TEXT...");
     }
     match store.add_line(&text) {
-        AddOutcome::Added { abs } => {
+        AddOutcome::Added { abs, task } => {
             let n = abs + 1;
             if json {
-                json_task("add", n, &store.tasks()[abs]);
+                json_task("add", n, &task);
             } else {
-                println!("{n} {}", store.tasks()[abs].raw);
+                println!("{n} {}", task.raw);
                 println!("{}: {n} added.", file_prefix(store));
             }
             0
@@ -265,9 +265,9 @@ fn cmd_text_op(store: &mut Store, pos: &[String], json: bool, op: TextOp) -> i32
         TextOp::Replace => store.edit_line(abs, &text),
     };
     match outcome {
-        EditOutcome::Saved { abs } => {
+        EditOutcome::Saved { abs, task } => {
             let n = abs + 1;
-            let t = &store.tasks()[abs];
+            let t = &task;
             if json {
                 json_task(name, n, t);
             } else if matches!(op, TextOp::Replace) {
@@ -309,9 +309,13 @@ fn cmd_pri(store: &mut Store, pos: &[String], json: bool) -> i32 {
     let prefix = file_prefix(store);
     let old = store.tasks()[abs].priority;
     match store.set_priority_at(abs, Some(c)) {
-        PriorityOutcome::Changed { abs, priority } => {
+        PriorityOutcome::Changed {
+            abs,
+            priority,
+            task,
+        } => {
             let n = abs + 1;
-            let t = &store.tasks()[abs];
+            let t = &task;
             if json {
                 json_task("pri", n, t);
             } else {
@@ -357,24 +361,40 @@ fn cmd_depri(store: &mut Store, pos: &[String], json: bool) -> i32 {
     }
     let prefix = file_prefix(store);
     let mut code = 0;
-    for abs in indices {
-        match store.set_priority_at(abs, None) {
-            PriorityOutcome::Changed { .. } | PriorityOutcome::Unchanged => {
-                let n = abs + 1;
-                let task = &store.tasks()[abs];
-                if json {
-                    json_task("depri", n, task);
-                } else {
-                    println!("{n} {}", task.raw);
-                    println!("{prefix}: {n} deprioritized.");
-                }
+    let mut indices = indices.into_iter().peekable();
+    while let Some(abs) = indices.next() {
+        let committed;
+        let task = match store.set_priority_at(abs, None) {
+            PriorityOutcome::Changed { task, .. } => {
+                committed = task;
+                &*committed
             }
-            PriorityOutcome::OutOfRange => code = err(format!("no task {}", abs + 1)),
-            PriorityOutcome::Aborted(_) => code = err("file changed on disk; nothing changed"),
-            PriorityOutcome::Error(e) => code = store_error(json, "depri", e),
+            PriorityOutcome::Unchanged => &store.tasks()[abs],
+            PriorityOutcome::OutOfRange => {
+                code = err(format!("no task {}", abs + 1));
+                continue;
+            }
+            PriorityOutcome::Aborted(_) => {
+                return err("file changed on disk; stopped deprioritizing");
+            }
+            PriorityOutcome::Error(e) => return store_error(json, "depri", e),
+        };
+        let n = abs + 1;
+        if json {
+            json_task("depri", n, task);
+        } else {
+            println!("{n} {}", task.raw);
+            println!("{prefix}: {n} deprioritized.");
+        }
+        if indices.peek().is_some() && store.hook_invalidated_live_indices() {
+            return remaining_rows_invalidated();
         }
     }
     code
+}
+
+fn remaining_rows_invalidated() -> i32 {
+    err("post-commit hook invalidated task numbers; remaining tasks were not processed")
 }
 
 fn cmd_done(store: &mut Store, pos: &[String], json: bool) -> i32 {
@@ -397,32 +417,47 @@ fn cmd_done(store: &mut Store, pos: &[String], json: bool) -> i32 {
     let prefix = file_prefix(store);
     let mut code = 0;
     // (number, completed task, optional (next number, spawned task))
-    type Completed = (usize, Task, Option<(usize, Task)>);
+    type Completed = (usize, Box<Task>, Option<(usize, Box<Task>)>);
     let mut completed: Vec<Completed> = Vec::new();
-    for abs in indices {
+    let mut indices = indices.into_iter().peekable();
+    while let Some(abs) = indices.next() {
         if store.tasks()[abs].done {
             code = err(format!("task {} already done", abs + 1));
             continue;
         }
         match store.toggle_complete(abs) {
-            CompleteOutcome::Completed { abs } => {
-                completed.push((abs + 1, store.tasks()[abs].clone(), None));
+            CompleteOutcome::Completed { abs, task } => {
+                completed.push((abs + 1, task, None));
             }
-            CompleteOutcome::CompletedSpawned { abs, next } => {
-                completed.push((
-                    abs + 1,
-                    store.tasks()[abs].clone(),
-                    Some((next + 1, store.tasks()[next].clone())),
-                ));
+            CompleteOutcome::CompletedSpawned {
+                abs,
+                next,
+                task,
+                successor,
+            } => {
+                completed.push((abs + 1, task, Some((next + 1, successor))));
             }
             CompleteOutcome::Uncompleted { .. } | CompleteOutcome::OutOfRange => {}
-            CompleteOutcome::Aborted(_) => code = err("file changed on disk; nothing done"),
-            CompleteOutcome::Error(e) => code = store_error(json, "done", e),
+            CompleteOutcome::Aborted(_) => {
+                code = err("file changed on disk; stopped completing tasks");
+                break;
+            }
+            CompleteOutcome::Error(e) => {
+                code = store_error(json, "done", e);
+                break;
+            }
+        }
+        if indices.peek().is_some() && store.hook_invalidated_live_indices() {
+            code = remaining_rows_invalidated();
+            break;
         }
     }
     completed.reverse(); // back to ascending for display
     if json {
-        let refs: Vec<(usize, &Task)> = completed.iter().map(|(n, task, _)| (*n, task)).collect();
+        let refs: Vec<(usize, &Task)> = completed
+            .iter()
+            .map(|(n, task, _)| (*n, task.as_ref()))
+            .collect();
         println!(
             "{{\"ok\":true,\"action\":\"done\",\"tasks\":{}}}",
             json::task_array(&refs)
@@ -471,15 +506,15 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
         let term = pos[1..].join(" ");
         let old_raw = store.tasks()[abs].raw.clone();
         return match store.remove_term_at(abs, &term) {
-            EditOutcome::Saved { abs } => {
+            EditOutcome::Saved { abs, task } => {
                 let n = abs + 1;
                 if json {
-                    json_task("del", n, &store.tasks()[abs]);
+                    json_task("del", n, &task);
                 } else {
                     // todo.sh: old line, "Removed '..' from task.", new line.
                     println!("{n} {old_raw}");
                     println!("{prefix}: Removed '{term}' from task.");
-                    println!("{n} {}", store.tasks()[abs].raw);
+                    println!("{n} {}", task.raw);
                 }
                 0
             }
@@ -506,7 +541,8 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
     indices.reverse();
     let mut removed: Vec<(usize, Task)> = Vec::new();
     let mut code = 0;
-    for abs in indices {
+    let mut indices = indices.into_iter().peekable();
+    while let Some(abs) = indices.next() {
         let task = store.tasks()[abs].clone();
         // todo.sh prompts before each deletion unless `-f`/`--force`.
         if !force && !confirm(&format!("Delete '{}'? (y/n) ", task.raw)) {
@@ -516,8 +552,18 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
         match store.delete(abs) {
             DeleteOutcome::Deleted { .. } => removed.push((abs + 1, task)),
             DeleteOutcome::OutOfRange => code = err(format!("no task {}", abs + 1)),
-            DeleteOutcome::Aborted(_) => code = err("file changed on disk; nothing deleted"),
-            DeleteOutcome::Error(e) => code = store_error(json, "del", e),
+            DeleteOutcome::Aborted(_) => {
+                code = err("file changed on disk; stopped deleting tasks");
+                break;
+            }
+            DeleteOutcome::Error(e) => {
+                code = store_error(json, "del", e);
+                break;
+            }
+        }
+        if indices.peek().is_some() && store.hook_invalidated_live_indices() {
+            code = remaining_rows_invalidated();
+            break;
         }
     }
     removed.reverse();

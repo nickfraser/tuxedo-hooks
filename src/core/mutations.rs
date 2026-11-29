@@ -61,14 +61,24 @@ impl Store {
                 } else {
                     HookEvent::Complete
                 };
-                if let Err(e) = self.persist_with_hook(event) {
+                if let Err(e) = self.persist() {
                     return CompleteOutcome::Error(e);
                 }
-                match (was_done, spawned) {
+                let outcome = match (was_done, spawned) {
                     (true, _) => CompleteOutcome::Uncompleted { abs },
-                    (false, Some(next)) => CompleteOutcome::CompletedSpawned { abs, next },
-                    (false, None) => CompleteOutcome::Completed { abs },
-                }
+                    (false, Some(next)) => CompleteOutcome::CompletedSpawned {
+                        abs,
+                        next,
+                        task: Box::new(self.tasks[abs].clone()),
+                        successor: Box::new(self.tasks[next].clone()),
+                    },
+                    (false, None) => CompleteOutcome::Completed {
+                        abs,
+                        task: Box::new(self.tasks[abs].clone()),
+                    },
+                };
+                self.post_commit(event);
+                outcome
             }
             Err(e) => CompleteOutcome::Error(StoreError::Parse(e)),
         }
@@ -84,10 +94,7 @@ impl Store {
         }
         self.push_history();
         match self.tasks[abs].cycle_priority() {
-            Ok(priority) => match self.persist_with_hook(HookEvent::Update) {
-                Ok(()) => PriorityOutcome::Changed { abs, priority },
-                Err(e) => PriorityOutcome::Error(e),
-            },
+            Ok(priority) => self.persist_priority(abs, priority),
             Err(e) => PriorityOutcome::Error(StoreError::Parse(e)),
         }
     }
@@ -106,12 +113,31 @@ impl Store {
         }
         self.push_history();
         match self.tasks[abs].set_priority(priority) {
-            Ok(()) => match self.persist_with_hook(HookEvent::Update) {
-                Ok(()) => PriorityOutcome::Changed { abs, priority },
-                Err(e) => PriorityOutcome::Error(e),
-            },
+            Ok(()) => self.persist_priority(abs, priority),
             Err(e) => PriorityOutcome::Error(StoreError::Parse(e)),
         }
+    }
+
+    fn persist_priority(&mut self, abs: usize, priority: Option<char>) -> PriorityOutcome {
+        match self.persist_task_with_hook(abs, HookEvent::Update) {
+            Ok(task) => PriorityOutcome::Changed {
+                abs,
+                priority,
+                task,
+            },
+            Err(e) => PriorityOutcome::Error(e),
+        }
+    }
+
+    fn persist_task_with_hook(
+        &mut self,
+        abs: usize,
+        event: HookEvent,
+    ) -> Result<Box<todo::Task>, StoreError> {
+        self.persist()?;
+        let task = Box::new(self.tasks[abs].clone());
+        self.post_commit(event);
+        Ok(task)
     }
 
     pub fn move_tasks(&mut self, swaps: &[(usize, usize)]) -> MoveOutcome {
@@ -132,9 +158,10 @@ impl Store {
         for &(abs, target) in swaps {
             self.tasks.swap(abs, target);
         }
-        match self.persist_with_hook(HookEvent::Update) {
+        match self.persist() {
             Ok(()) => {
                 self.history.push(previous);
+                self.post_commit(HookEvent::Update);
                 MoveOutcome::Moved
             }
             Err(e) => {
@@ -196,8 +223,8 @@ impl Store {
                 self.push_history();
                 self.tasks.push(task);
                 let abs = self.tasks.len() - 1;
-                match self.persist_with_hook(HookEvent::Create) {
-                    Ok(()) => AddOutcome::Added { abs },
+                match self.persist_task_with_hook(abs, HookEvent::Create) {
+                    Ok(task) => AddOutcome::Added { abs, task },
                     Err(e) => AddOutcome::Error(e),
                 }
             }
@@ -296,8 +323,8 @@ impl Store {
             Ok(task) => {
                 self.push_history();
                 self.tasks[abs] = task;
-                match self.persist_with_hook(HookEvent::Update) {
-                    Ok(()) => EditOutcome::Saved { abs },
+                match self.persist_task_with_hook(abs, HookEvent::Update) {
+                    Ok(task) => EditOutcome::Saved { abs, task },
                     Err(e) => EditOutcome::Error(e),
                 }
             }

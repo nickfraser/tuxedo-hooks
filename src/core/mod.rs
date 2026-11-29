@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::hooks::{self, HookConfig, HookContext, HookEvent, HookReport};
+use crate::hooks::{
+    self, HookConfig, HookContext, HookEvent, HookExecution, HookRefresh, HookReport,
+};
 use crate::todo::{self, Task};
 
 mod archive;
@@ -128,6 +130,13 @@ impl Store {
         std::mem::take(&mut self.hook_reports)
     }
 
+    /// The last undrained report invalidated live indices, or could not verify them.
+    pub(crate) fn hook_invalidated_live_indices(&self) -> bool {
+        self.hook_reports
+            .last()
+            .is_some_and(|report| report.live != HookRefresh::Unchanged)
+    }
+
     /// Cloned `raw` for the task at `abs`, or `None` if out of range.
     pub fn task_raw(&self, abs: usize) -> Option<String> {
         self.tasks.get(abs).map(|t| t.raw.clone())
@@ -148,23 +157,55 @@ impl Store {
         true
     }
 
-    /// Run the hook selected for a committed event and queue a report for the
-    /// caller to render. Hook failures never affect the already-committed task
-    /// mutation.
+    /// Run the hook for a committed event, refresh both snapshots, and queue a
+    /// report. A hook or refresh failure never rolls back the committed mutation.
     pub(crate) fn post_commit(&mut self, event: HookEvent) {
         let Some(script) = self.hooks.after_mutation.as_deref().map(Path::to_path_buf) else {
             return;
         };
-        let context = hook_context(&self.file_path, self.archive.path());
-        let report = match context {
+        // Establish the archive baseline before the hook if startup hasn't
+        // loaded it yet. An unchanged pre-existing archive isn't a hook edit.
+        let archive_loaded =
+            self.archive.loader.is_some() && matches!(self.refresh_archive_snapshot(), Ok(true));
+        let mut report = match hook_context(&self.file_path, self.archive.path()) {
             Some(context) => hooks::run(event, &script, &context),
             None => HookReport {
                 event,
                 script,
-                execution: crate::hooks::HookExecution::SpawnFailed,
+                execution: HookExecution::SpawnFailed,
+                live: HookRefresh::NotAttempted,
+                archive: HookRefresh::NotAttempted,
             },
         };
+        let live = hook_refresh(self.refresh_live_snapshot());
+        let archive = hook_refresh(self.refresh_archive_snapshot());
+        if live != HookRefresh::Unchanged || archive != HookRefresh::Unchanged {
+            self.history.clear();
+        }
+        report.live = live;
+        // The UI must also learn about a startup snapshot we installed.
+        report.archive = if archive_loaded && archive == HookRefresh::Unchanged {
+            HookRefresh::Reloaded
+        } else {
+            archive
+        };
         self.hook_reports.push(report);
+    }
+}
+
+fn hook_refresh(result: std::io::Result<bool>) -> HookRefresh {
+    match result {
+        Ok(true) => HookRefresh::Reloaded,
+        Ok(false) => HookRefresh::Unchanged,
+        Err(e) => HookRefresh::ReadFailed(e.kind()),
+    }
+}
+
+fn read_optional_body(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

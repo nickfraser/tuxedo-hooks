@@ -1,5 +1,5 @@
-use super::Store;
 use super::outcome::{DrainReport, Reconcile};
+use super::{Store, read_optional_body};
 use crate::hooks::HookEvent;
 use crate::{inbox, todo};
 
@@ -15,6 +15,11 @@ impl Store {
         self.apply_external_state(read)
     }
 
+    pub(super) fn refresh_live_snapshot(&mut self) -> std::io::Result<bool> {
+        let body = read_optional_body(&self.file_path)?.unwrap_or_default();
+        Ok(self.apply_live_body(body))
+    }
+
     /// Decide what to do with a read result for the todo file. `NotFound`
     /// reloads as empty (the user may have deleted the file out from under us);
     /// any other I/O error preserves in-memory tasks and signals the caller to
@@ -26,13 +31,21 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return Reconcile::ReadError,
         };
+        if self.apply_live_body(on_disk) {
+            self.history.clear();
+            Reconcile::Reloaded
+        } else {
+            Reconcile::Unchanged
+        }
+    }
+
+    fn apply_live_body(&mut self, on_disk: String) -> bool {
         if on_disk == self.last_disk {
-            return Reconcile::Unchanged;
+            return false;
         }
         self.tasks = todo::parse_file(&on_disk);
         self.last_disk = on_disk;
-        self.history.clear();
-        Reconcile::Reloaded
+        true
     }
 
     /// Merge any sibling `inbox.txt` (or recovered staging file from a previous

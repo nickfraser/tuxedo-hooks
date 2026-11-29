@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use super::Store;
 use super::outcome::{
     ArchiveDeleteOutcome, ArchiveOutcome, Reconcile, StoreError, UnarchiveOutcome,
 };
+use super::{Store, read_optional_body};
 use crate::todo::{self, Task};
 
 /// Owns the archived (`done.txt`) tasks and the lifecycle around loading them
@@ -106,13 +106,54 @@ enum ArchiveRefresh {
     Error(std::io::Error),
 }
 
+// Publish the destination first so a failed source write cannot lose a task.
+// These are two separate writes, with best-effort rollback, not a transaction.
+fn write_move(
+    destination: &Path,
+    previous_destination: Option<&str>,
+    destination_body: &str,
+    source: &Path,
+    source_body: &str,
+    archive_is_destination: bool,
+) -> Result<(), StoreError> {
+    todo::write_atomic(destination, destination_body).map_err(|e| {
+        if archive_is_destination {
+            StoreError::ArchiveIo(e)
+        } else {
+            StoreError::Write(e)
+        }
+    })?;
+    if let Err(e) = todo::write_atomic(source, source_body) {
+        let write = if archive_is_destination {
+            StoreError::Write(e)
+        } else {
+            StoreError::ArchiveIo(e)
+        };
+        let restore = match previous_destination {
+            Some(body) => todo::write_atomic(destination, body),
+            None => std::fs::remove_file(destination),
+        };
+        if let Err(rollback) = restore {
+            return Err(StoreError::MoveRollback {
+                write: Box::new(write),
+                destination: destination.to_path_buf(),
+                rollback,
+            });
+        }
+        return Err(write);
+    }
+    Ok(())
+}
+
 impl Store {
     fn read_archive_body(&self) -> std::io::Result<String> {
-        match std::fs::read_to_string(&self.archive.path) {
-            Ok(body) => Ok(body),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e),
-        }
+        Ok(read_optional_body(&self.archive.path)?.unwrap_or_default())
+    }
+
+    pub(super) fn refresh_archive_snapshot(&mut self) -> std::io::Result<bool> {
+        self.archive.loader = None;
+        let body = self.read_archive_body()?;
+        Ok(self.apply_archive_body(body))
     }
 
     fn refresh_archive_for_mutation(&mut self) -> ArchiveRefresh {
@@ -165,6 +206,10 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return false,
         };
+        self.apply_archive_body(on_disk)
+    }
+
+    fn apply_archive_body(&mut self, on_disk: String) -> bool {
         if on_disk == self.archive.last_disk {
             return false;
         }
@@ -183,27 +228,28 @@ impl Store {
             return ArchiveOutcome::Nothing;
         }
         // Read fresh so an external edit to done.txt since startup isn't lost.
-        let previous_archive_body = match self.read_archive_body() {
+        let previous_archive_body = match read_optional_body(&self.archive.path) {
             Ok(b) => b,
             Err(e) => return ArchiveOutcome::Error(StoreError::ArchiveIo(e)),
         };
-        let mut combined = previous_archive_body.clone();
+        let mut combined = previous_archive_body.clone().unwrap_or_default();
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
         }
         combined.push_str(&todo::serialize(&to_move));
-        // Write done.txt before truncating todo.txt so a failed archive can't
-        // lose data; if the todo write fails, roll done.txt back.
-        if let Err(e) = todo::write_atomic(&self.archive.path, &combined) {
-            return ArchiveOutcome::Error(StoreError::ArchiveIo(e));
-        }
         let remaining: Vec<Task> = self.tasks.iter().filter(|t| !t.done).cloned().collect();
         let remaining_body = todo::serialize(&remaining);
-        if let Err(e) = todo::write_atomic(&self.file_path, &remaining_body) {
-            let _ = todo::write_atomic(&self.archive.path, &previous_archive_body);
-            return ArchiveOutcome::Error(StoreError::Write(e));
+        if let Err(e) = write_move(
+            &self.archive.path,
+            previous_archive_body.as_deref(),
+            &combined,
+            &self.file_path,
+            &remaining_body,
+            true,
+        ) {
+            return ArchiveOutcome::Error(e);
         }
-        self.push_history();
+        self.history.clear();
         let count = to_move.len();
         self.tasks = remaining;
         self.last_disk = remaining_body;
@@ -217,7 +263,11 @@ impl Store {
     /// Move an archived task back into the live list. `archive_idx` indexes
     /// `self.archive.tasks()`.
     pub fn unarchive(&mut self, archive_idx: usize) -> UnarchiveOutcome {
-        match self.reconcile() {
+        let previous_live_body = match read_optional_body(&self.file_path) {
+            Ok(body) => body,
+            Err(_) => return UnarchiveOutcome::Aborted(Reconcile::ReadError),
+        };
+        match self.apply_external_state(Ok(previous_live_body.clone().unwrap_or_default())) {
             Reconcile::Unchanged => {}
             other => return UnarchiveOutcome::Aborted(other),
         }
@@ -242,16 +292,25 @@ impl Store {
             .map(|(_, t)| t.clone())
             .collect();
         let archive_body = todo::serialize(&new_archive);
-        if let Err(e) = todo::write_atomic(&self.archive.path, &archive_body) {
-            return UnarchiveOutcome::Error(StoreError::ArchiveIo(e));
-        }
-        self.archive.tasks = new_archive;
-        self.archive.last_disk = archive_body;
-        self.push_history();
-        self.tasks.push(task);
-        if let Err(e) = self.persist_with_hook(crate::hooks::HookEvent::Unarchive) {
+        let mut new_live = self.tasks.clone();
+        new_live.push(task);
+        let live_body = todo::serialize(&new_live);
+        if let Err(e) = write_move(
+            &self.file_path,
+            previous_live_body.as_deref(),
+            &live_body,
+            &self.archive.path,
+            &archive_body,
+            false,
+        ) {
             return UnarchiveOutcome::Error(e);
         }
+        self.tasks = new_live;
+        self.last_disk = live_body;
+        self.archive.tasks = new_archive;
+        self.archive.last_disk = archive_body;
+        self.history.clear();
+        self.post_commit(crate::hooks::HookEvent::Unarchive);
         UnarchiveOutcome::Unarchived
     }
 
@@ -368,6 +427,135 @@ mod tests {
     }
 
     #[test]
+    fn undo_cannot_restore_archived_rows_to_the_live_file() {
+        use crate::core::{AddOutcome, UndoOutcome};
+
+        let dir = dir_for("archive-undo");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        let completed = "x 2026-05-05 2026-05-01 Water plants due:2026-05-05 rec:1d\n\
+                         x 2026-05-05 2026-05-01 Submit receipt\n";
+        std::fs::write(&todo_path, completed).unwrap();
+        let mut store = Store::open_sync(todo_path.clone(), completed.into(), "2026-05-06".into());
+        assert!(matches!(
+            store.add_finalized("keep"),
+            AddOutcome::Added { .. }
+        ));
+        assert!(matches!(
+            store.archive_completed(),
+            ArchiveOutcome::Archived { count: 2 }
+        ));
+        assert!(matches!(store.undo(), UndoOutcome::Nothing));
+        assert!(matches!(store.archive_completed(), ArchiveOutcome::Nothing));
+        assert_eq!(std::fs::read_to_string(&done_path).unwrap(), completed);
+        assert_eq!(
+            std::fs::read_to_string(&todo_path).unwrap(),
+            "2026-05-06 keep\n"
+        );
+
+        assert!(matches!(
+            store.add_finalized("undo me"),
+            AddOutcome::Added { .. }
+        ));
+        assert!(matches!(store.undo(), UndoOutcome::Undone));
+        assert_eq!(
+            std::fs::read_to_string(&todo_path).unwrap(),
+            "2026-05-06 keep\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_cannot_remove_an_unarchived_task() {
+        use crate::core::{AddOutcome, UndoOutcome};
+
+        let dir = dir_for("unarchive-undo");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        std::fs::write(&todo_path, "").unwrap();
+        std::fs::write(&done_path, "x 2026-05-05 2026-05-01 reopened\n").unwrap();
+        let mut store = Store::open_sync(todo_path.clone(), "".into(), "2026-05-06".into());
+        assert!(matches!(
+            store.add_finalized("keep"),
+            AddOutcome::Added { .. }
+        ));
+        assert!(matches!(store.unarchive(0), UnarchiveOutcome::Unarchived));
+        assert!(matches!(store.undo(), UndoOutcome::Nothing));
+        assert_eq!(std::fs::read_to_string(&done_path).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(&todo_path).unwrap(),
+            "2026-05-06 keep\n2026-05-01 reopened\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_archive_moves_preserve_both_files_and_history() {
+        for archiving in [true, false] {
+            for block_live in [true, false] {
+                let dir = dir_for(&format!("move-failure-{archiving}-{block_live}"));
+                let todo_path = dir.join("todo.txt");
+                let done_path = dir.join("done.txt");
+                let live = "x 2026-05-05 2026-05-01 completed\nkeep\n";
+                let done = "x 2026-04-12 2026-04-10 archived";
+                std::fs::write(&todo_path, live).unwrap();
+                std::fs::write(&done_path, done).unwrap();
+                let mut store =
+                    Store::open_sync(todo_path.clone(), live.into(), "2026-05-06".into());
+                store.push_history();
+                store.set_hooks(HookConfig {
+                    after_mutation: Some("/definitely/not/a/tuxedo-hooks-hook".into()),
+                });
+                let blocked_path = if block_live { &todo_path } else { &done_path };
+                std::fs::create_dir(blocked_path.with_extension("tmp")).unwrap();
+
+                let error = match (archiving, block_live) {
+                    (true, _) => match store.archive_completed() {
+                        ArchiveOutcome::Error(e) => e,
+                        other => panic!("expected write failure, got {other:?}"),
+                    },
+                    (false, _) => match store.unarchive(0) {
+                        UnarchiveOutcome::Error(e) => e,
+                        other => panic!("expected write failure, got {other:?}"),
+                    },
+                };
+                if block_live {
+                    assert!(matches!(error, StoreError::Write(_)));
+                } else {
+                    assert!(matches!(error, StoreError::ArchiveIo(_)));
+                }
+                assert_eq!(std::fs::read_to_string(&todo_path).unwrap(), live);
+                assert_eq!(std::fs::read_to_string(&done_path).unwrap(), done);
+                assert_eq!(store.last_disk, live);
+                assert_eq!(store.archive.last_disk, done);
+                assert_eq!(todo::serialize(store.tasks()), live);
+                assert_eq!(store.archive().tasks()[0].raw, done);
+                assert_eq!(store.history.len(), 1);
+                assert!(store.take_hook_reports().is_empty());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_archive_restores_an_absent_destination() {
+        let dir = dir_for("move-failure-absent");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        let live = "x 2026-05-05 2026-05-01 completed\n";
+        std::fs::write(&todo_path, live).unwrap();
+        std::fs::create_dir(todo_path.with_extension("tmp")).unwrap();
+        let mut store = Store::open_sync(todo_path.clone(), live.into(), "2026-05-06".into());
+        assert!(matches!(
+            store.archive_completed(),
+            ArchiveOutcome::Error(StoreError::Write(_))
+        ));
+        assert!(!done_path.exists());
+        assert_eq!(std::fs::read_to_string(&todo_path).unwrap(), live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn archive_emits_one_hook_after_both_files_commit() {
         let mut store = build_store("x 2026-05-05 2026-05-01 done\n");
         store.set_hooks(HookConfig {
@@ -381,6 +569,108 @@ mod tests {
         let reports = store.take_hook_reports();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].event, HookEvent::Archive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_reload_replaces_both_snapshots_even_on_nonzero_exit() {
+        use crate::core::{DeleteOutcome, MoveOutcome, UndoOutcome};
+        use crate::hooks::{HookExecution, HookRefresh, write_test_hook};
+
+        for exit in [0, 7] {
+            let dir = dir_for(&format!("hook-rewrites-{exit}"));
+            let todo_path = dir.join("todo.txt");
+            let done_path = dir.join("other-done.txt");
+            let live = "first\nsecond\n";
+            let old_done = "x 2026-05-01 2026-04-10 stale\n";
+            let new_done = "x 2026-05-02 2026-04-11 refreshed\n";
+            std::fs::write(&todo_path, live).unwrap();
+            std::fs::write(&done_path, old_done).unwrap();
+            let mut store =
+                Store::open_sync_with_done(todo_path, done_path, live.into(), "2026-05-06".into());
+            // Queue a stale startup result without relying on thread timing.
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send((old_done.into(), todo::parse_file(old_done)))
+                .unwrap();
+            store.archive.loader = Some(rx);
+            store.set_hooks(HookConfig {
+                after_mutation: Some(write_test_hook(
+                    &dir,
+                    &format!(
+                        "printf 'second\\nfirst\\n' | cmp - \"$TUXEDO_HOOKS_TODO_FILE\"\n\
+                     printf 'hook task\\n' > \"$TUXEDO_HOOKS_TODO_FILE\"\n\
+                     printf '%s' '{new_done}' > \"$TUXEDO_HOOKS_DONE_FILE\"\nexit {exit}"
+                    ),
+                )),
+            });
+
+            assert!(matches!(store.move_tasks(&[(0, 1)]), MoveOutcome::Moved));
+            let reports = store.take_hook_reports();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].execution,
+                if exit == 0 {
+                    HookExecution::Succeeded
+                } else {
+                    HookExecution::Exited(exit)
+                }
+            );
+            assert_eq!(reports[0].live, HookRefresh::Reloaded);
+            assert_eq!(reports[0].archive, HookRefresh::Reloaded);
+            assert_eq!(store.tasks()[0].raw, "hook task");
+            assert_eq!(store.last_disk, "hook task\n");
+            assert_eq!(store.archive.last_disk, new_done);
+            assert_eq!(todo::serialize(store.archive().tasks()), new_done);
+            assert!(store.archive.loader.is_none());
+            assert!(!store.poll_archive());
+            assert!(matches!(store.undo(), UndoOutcome::Nothing));
+
+            store.set_hooks(HookConfig::default());
+            assert!(matches!(store.delete(0), DeleteOutcome::Deleted { .. }));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_refresh_reports_read_failure_and_keeps_last_good_snapshot() {
+        use crate::core::AddOutcome;
+        use crate::hooks::{HookExecution, HookRefresh, write_test_hook};
+
+        let dir = dir_for("hook-read-failure");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        let prior = "x 2026-05-01 2026-04-01 prior\n";
+        std::fs::write(&todo_path, "").unwrap();
+        std::fs::write(&done_path, prior).unwrap();
+        let mut store = Store::open_sync(todo_path, "".into(), "2026-05-06".into());
+        store.set_hooks(HookConfig {
+            after_mutation: Some(write_test_hook(
+                &dir,
+                "printf 'hook task\\n' >> \"$TUXEDO_HOOKS_TODO_FILE\"\n\
+                 printf '\\377' > \"$TUXEDO_HOOKS_DONE_FILE\"\nexit 7",
+            )),
+        });
+
+        assert!(matches!(
+            store.add_finalized("committed"),
+            AddOutcome::Added { .. }
+        ));
+        let reports = store.take_hook_reports();
+        assert_eq!(reports[0].execution, HookExecution::Exited(7));
+        assert_eq!(reports[0].live, HookRefresh::Reloaded);
+        assert_eq!(
+            reports[0].archive,
+            HookRefresh::ReadFailed(std::io::ErrorKind::InvalidData)
+        );
+        assert!(reports[0].diagnostic().contains("exited with status 7"));
+        assert!(reports[0].diagnostic().contains("could not read archive"));
+        assert_eq!(store.last_disk, "2026-05-06 committed\nhook task\n");
+        assert_eq!(store.archive.last_disk, prior);
+        assert_eq!(todo::serialize(store.archive().tasks()), prior);
+        assert!(store.history.is_empty());
+        assert_eq!(std::fs::read(&done_path).unwrap(), [255]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
