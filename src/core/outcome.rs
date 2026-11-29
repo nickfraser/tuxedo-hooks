@@ -14,6 +14,12 @@ pub enum StoreError {
     Write(std::io::Error),
     /// Reading or writing the sibling `done.txt` failed.
     ArchiveIo(std::io::Error),
+    /// The source write failed and the already-written destination could not be restored.
+    MoveRollback {
+        write: Box<StoreError>,
+        destination: std::path::PathBuf,
+        rollback: std::io::Error,
+    },
     /// A constructed line failed to parse.
     Parse(ParseError),
     /// A `+project` / `@context` mutation was rejected.
@@ -25,6 +31,15 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::Write(e) => write!(f, "write failed: {e}"),
             StoreError::ArchiveIo(e) => write!(f, "done.txt: {e}"),
+            StoreError::MoveRollback {
+                write,
+                destination,
+                rollback,
+            } => write!(
+                f,
+                "{write}; could not restore {}: {rollback}",
+                destination.display()
+            ),
             StoreError::Parse(e) => write!(f, "{e}"),
             StoreError::Tag(e) => write!(f, "{e}"),
         }

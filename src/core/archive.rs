@@ -106,13 +106,56 @@ enum ArchiveRefresh {
     Error(std::io::Error),
 }
 
+fn read_optional_body(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Publish the destination first so a failed source write cannot lose a task.
+// These are two separate writes, with best-effort rollback, not a transaction.
+fn write_move(
+    destination: &Path,
+    previous_destination: Option<&str>,
+    destination_body: &str,
+    source: &Path,
+    source_body: &str,
+    archive_is_destination: bool,
+) -> Result<(), StoreError> {
+    todo::write_atomic(destination, destination_body).map_err(|e| {
+        if archive_is_destination {
+            StoreError::ArchiveIo(e)
+        } else {
+            StoreError::Write(e)
+        }
+    })?;
+    if let Err(e) = todo::write_atomic(source, source_body) {
+        let write = if archive_is_destination {
+            StoreError::Write(e)
+        } else {
+            StoreError::ArchiveIo(e)
+        };
+        let restore = match previous_destination {
+            Some(body) => todo::write_atomic(destination, body),
+            None => std::fs::remove_file(destination),
+        };
+        if let Err(rollback) = restore {
+            return Err(StoreError::MoveRollback {
+                write: Box::new(write),
+                destination: destination.to_path_buf(),
+                rollback,
+            });
+        }
+        return Err(write);
+    }
+    Ok(())
+}
+
 impl Store {
     fn read_archive_body(&self) -> std::io::Result<String> {
-        match std::fs::read_to_string(&self.archive.path) {
-            Ok(body) => Ok(body),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e),
-        }
+        Ok(read_optional_body(&self.archive.path)?.unwrap_or_default())
     }
 
     fn refresh_archive_for_mutation(&mut self) -> ArchiveRefresh {
@@ -183,25 +226,26 @@ impl Store {
             return ArchiveOutcome::Nothing;
         }
         // Read fresh so an external edit to done.txt since startup isn't lost.
-        let previous_archive_body = match self.read_archive_body() {
+        let previous_archive_body = match read_optional_body(&self.archive.path) {
             Ok(b) => b,
             Err(e) => return ArchiveOutcome::Error(StoreError::ArchiveIo(e)),
         };
-        let mut combined = previous_archive_body.clone();
+        let mut combined = previous_archive_body.clone().unwrap_or_default();
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
         }
         combined.push_str(&todo::serialize(&to_move));
-        // Write done.txt before truncating todo.txt so a failed archive can't
-        // lose data; if the todo write fails, roll done.txt back.
-        if let Err(e) = todo::write_atomic(&self.archive.path, &combined) {
-            return ArchiveOutcome::Error(StoreError::ArchiveIo(e));
-        }
         let remaining: Vec<Task> = self.tasks.iter().filter(|t| !t.done).cloned().collect();
         let remaining_body = todo::serialize(&remaining);
-        if let Err(e) = todo::write_atomic(&self.file_path, &remaining_body) {
-            let _ = todo::write_atomic(&self.archive.path, &previous_archive_body);
-            return ArchiveOutcome::Error(StoreError::Write(e));
+        if let Err(e) = write_move(
+            &self.archive.path,
+            previous_archive_body.as_deref(),
+            &combined,
+            &self.file_path,
+            &remaining_body,
+            true,
+        ) {
+            return ArchiveOutcome::Error(e);
         }
         self.history.clear();
         let count = to_move.len();
@@ -217,7 +261,11 @@ impl Store {
     /// Move an archived task back into the live list. `archive_idx` indexes
     /// `self.archive.tasks()`.
     pub fn unarchive(&mut self, archive_idx: usize) -> UnarchiveOutcome {
-        match self.reconcile() {
+        let previous_live_body = match read_optional_body(&self.file_path) {
+            Ok(body) => body,
+            Err(_) => return UnarchiveOutcome::Aborted(Reconcile::ReadError),
+        };
+        match self.apply_external_state(Ok(previous_live_body.clone().unwrap_or_default())) {
             Reconcile::Unchanged => {}
             other => return UnarchiveOutcome::Aborted(other),
         }
@@ -242,15 +290,23 @@ impl Store {
             .map(|(_, t)| t.clone())
             .collect();
         let archive_body = todo::serialize(&new_archive);
-        if let Err(e) = todo::write_atomic(&self.archive.path, &archive_body) {
-            return UnarchiveOutcome::Error(StoreError::ArchiveIo(e));
-        }
-        self.archive.tasks = new_archive;
-        self.archive.last_disk = archive_body;
-        self.tasks.push(task);
-        if let Err(e) = self.persist() {
+        let mut new_live = self.tasks.clone();
+        new_live.push(task);
+        let live_body = todo::serialize(&new_live);
+        if let Err(e) = write_move(
+            &self.file_path,
+            previous_live_body.as_deref(),
+            &live_body,
+            &self.archive.path,
+            &archive_body,
+            false,
+        ) {
             return UnarchiveOutcome::Error(e);
         }
+        self.tasks = new_live;
+        self.last_disk = live_body;
+        self.archive.tasks = new_archive;
+        self.archive.last_disk = archive_body;
         self.history.clear();
         self.post_commit(crate::hooks::HookEvent::Unarchive);
         UnarchiveOutcome::Unarchived
@@ -428,6 +484,72 @@ mod tests {
             std::fs::read_to_string(&todo_path).unwrap(),
             "2026-05-06 keep\n2026-05-01 reopened\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_archive_moves_preserve_both_files_and_history() {
+        for archiving in [true, false] {
+            for block_live in [true, false] {
+                let dir = dir_for(&format!("move-failure-{archiving}-{block_live}"));
+                let todo_path = dir.join("todo.txt");
+                let done_path = dir.join("done.txt");
+                let live = "x 2026-05-05 2026-05-01 completed\nkeep\n";
+                let done = "x 2026-04-12 2026-04-10 archived";
+                std::fs::write(&todo_path, live).unwrap();
+                std::fs::write(&done_path, done).unwrap();
+                let mut store =
+                    Store::open_sync(todo_path.clone(), live.into(), "2026-05-06".into());
+                store.push_history();
+                store.set_hooks(HookConfig {
+                    after_mutation: Some("/definitely/not/a/tuxedo-hooks-hook".into()),
+                });
+                let blocked_path = if block_live { &todo_path } else { &done_path };
+                std::fs::create_dir(blocked_path.with_extension("tmp")).unwrap();
+
+                let error = match (archiving, block_live) {
+                    (true, _) => match store.archive_completed() {
+                        ArchiveOutcome::Error(e) => e,
+                        other => panic!("expected write failure, got {other:?}"),
+                    },
+                    (false, _) => match store.unarchive(0) {
+                        UnarchiveOutcome::Error(e) => e,
+                        other => panic!("expected write failure, got {other:?}"),
+                    },
+                };
+                if block_live {
+                    assert!(matches!(error, StoreError::Write(_)));
+                } else {
+                    assert!(matches!(error, StoreError::ArchiveIo(_)));
+                }
+                assert_eq!(std::fs::read_to_string(&todo_path).unwrap(), live);
+                assert_eq!(std::fs::read_to_string(&done_path).unwrap(), done);
+                assert_eq!(store.last_disk, live);
+                assert_eq!(store.archive.last_disk, done);
+                assert_eq!(todo::serialize(store.tasks()), live);
+                assert_eq!(store.archive().tasks()[0].raw, done);
+                assert_eq!(store.history.len(), 1);
+                assert!(store.take_hook_reports().is_empty());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_archive_restores_an_absent_destination() {
+        let dir = dir_for("move-failure-absent");
+        let todo_path = dir.join("todo.txt");
+        let done_path = dir.join("done.txt");
+        let live = "x 2026-05-05 2026-05-01 completed\n";
+        std::fs::write(&todo_path, live).unwrap();
+        std::fs::create_dir(todo_path.with_extension("tmp")).unwrap();
+        let mut store = Store::open_sync(todo_path.clone(), live.into(), "2026-05-06".into());
+        assert!(matches!(
+            store.archive_completed(),
+            ArchiveOutcome::Error(StoreError::Write(_))
+        ));
+        assert!(!done_path.exists());
+        assert_eq!(std::fs::read_to_string(&todo_path).unwrap(), live);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
