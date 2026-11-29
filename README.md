@@ -647,9 +647,16 @@ TUXEDO_HOOKS_TODO_FILE=/absolute/path/to/todo.txt
 TUXEDO_HOOKS_DONE_FILE=/absolute/path/to/done.txt
 ```
 
-Hook stdout and stderr are captured. A failing hook does not roll back the
-mutation: the TUI shows a warning, and a one-shot CLI command writes a
-diagnostic to stderr and exits with status `1`.
+After a hook attempt, tuxedo-hooks rereads both task files, even if the hook
+fails. If either file changed or could not be reread, undo history is reset.
+In CLI commands that take several task numbers, a hook that changes the live
+file or leaves it unreadable stops the command before it acts on any remaining
+numbers. CLI success output describes what tuxedo-hooks committed before the
+hook ran.
+
+Hook stdout and stderr are captured. A hook or refresh failure does not roll
+back the mutation: the TUI shows a warning, and a one-shot CLI command writes a
+diagnostic to stderr and exits with status `1` if it otherwise succeeded.
 
 Saved searches (created with `fs`) are written one per line as
 `filter.<name> = <query>`, where `<query>` is the `/`-search needle. They

@@ -26,7 +26,7 @@ fn same_sort_key(sort: Sort, a: &Task, b: &Task) -> bool {
 impl App {
     pub fn toggle_complete(&mut self, abs: usize) {
         match self.store.toggle_complete(abs) {
-            CompleteOutcome::Completed { abs } => {
+            CompleteOutcome::Completed { abs, .. } => {
                 self.flash("completed");
                 self.after_mutation(abs);
             }
@@ -201,7 +201,7 @@ impl App {
         }
 
         match self.store.add_finalized(&text) {
-            CoreAdd::Added { abs } => {
+            CoreAdd::Added { abs, .. } => {
                 self.flash("added");
                 self.after_mutation(abs);
                 AddOutcome::Saved
@@ -224,7 +224,7 @@ impl App {
         };
         let text = self.draft.text().to_string();
         match self.store.edit_line(idx, &text) {
-            EditOutcome::Saved { abs } => {
+            EditOutcome::Saved { abs, .. } => {
                 self.flash("saved");
                 self.after_mutation(abs);
             }
@@ -334,7 +334,7 @@ impl App {
                 return;
             };
             match self.store.append_at(abs, &format!("note:{}", target.rel)) {
-                EditOutcome::Saved { abs } => self.after_mutation(abs),
+                EditOutcome::Saved { abs, .. } => self.after_mutation(abs),
                 EditOutcome::Aborted(r) => {
                     self.handle_reconcile_abort(r);
                     return;

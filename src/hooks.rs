@@ -56,6 +56,15 @@ pub enum HookExecution {
     Signaled,
 }
 
+/// Result of rereading one file after a hook attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookRefresh {
+    NotAttempted,
+    Unchanged,
+    Reloaded,
+    ReadFailed(std::io::ErrorKind),
+}
+
 /// A presentation-free result queued by [`crate::core::Store`] after a hook
 /// attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,18 +72,22 @@ pub struct HookReport {
     pub event: HookEvent,
     pub script: PathBuf,
     pub execution: HookExecution,
+    pub live: HookRefresh,
+    pub archive: HookRefresh,
 }
 
 impl HookReport {
     pub fn failed(&self) -> bool {
         self.execution != HookExecution::Succeeded
+            || matches!(self.live, HookRefresh::ReadFailed(_))
+            || matches!(self.archive, HookRefresh::ReadFailed(_))
     }
 
     /// Stable, child-output-free diagnostic for TUI flashes and CLI stderr.
     pub fn diagnostic(&self) -> String {
         let event = self.event.as_str();
         let script = self.script.display();
-        match self.execution {
+        let mut message = match self.execution {
             HookExecution::Succeeded => String::new(),
             HookExecution::InvalidPath => {
                 format!("post-commit hook {event} failed: {script} is not an absolute path")
@@ -88,7 +101,18 @@ impl HookReport {
             HookExecution::Signaled => {
                 format!("post-commit hook {event} failed: {script} terminated by signal")
             }
+        };
+        for (file, refresh) in [("live file", self.live), ("archive", self.archive)] {
+            if let HookRefresh::ReadFailed(kind) = refresh {
+                if !message.is_empty() {
+                    message.push_str("; ");
+                }
+                message.push_str(&format!(
+                    "post-hook refresh for {event} ({script}) could not read {file}: {kind}"
+                ));
+            }
         }
+        message
     }
 }
 
@@ -119,7 +143,20 @@ pub fn run(event: HookEvent, script: &Path, context: &HookContext) -> HookReport
         event,
         script: script.to_path_buf(),
         execution,
+        live: HookRefresh::NotAttempted,
+        archive: HookRefresh::NotAttempted,
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn write_test_hook(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join("hook");
+    std::fs::write(&path, format!("#!/bin/sh\nset -e\n{body}\n")).expect("write test hook");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make test hook executable");
+    path
 }
 
 #[cfg(test)]
@@ -142,8 +179,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runner_sets_only_the_documented_context() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!(
             "tuxedo-hooks-hook-test-{}-{:?}",
             std::process::id(),
@@ -151,18 +186,11 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test directory");
-        let script = dir.join("hook");
         let output = dir.join("context");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$TUXEDO_HOOKS_EVENT\" \"$TUXEDO_HOOKS_ROOT\" \"$TUXEDO_HOOKS_TODO_FILE\" \"$TUXEDO_HOOKS_DONE_FILE\" > context\n",
-        )
-        .expect("write script");
-        let mut permissions = std::fs::metadata(&script)
-            .expect("script metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).expect("make script executable");
+        let script = write_test_hook(
+            &dir,
+            "printf '%s\\n%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$TUXEDO_HOOKS_EVENT\" \"$TUXEDO_HOOKS_ROOT\" \"$TUXEDO_HOOKS_TODO_FILE\" \"$TUXEDO_HOOKS_DONE_FILE\" > context",
+        );
         let context = HookContext {
             root: dir.clone(),
             todo_file: dir.join("todo.txt"),

@@ -2,10 +2,12 @@
 //!
 //! The core layer never produces user-facing strings (no flash, no stdout).
 //! Each mutation returns an outcome enum carrying the data a caller needs to
-//! render a message and, for the TUI, re-derive the cursor. The TUI maps these
-//! to flash strings; the CLI maps them to stdout/exit codes.
+//! render a message and, for the TUI, re-derive the cursor. Any task data and
+//! row numbers describe the committed mutation, before the hook can rewrite
+//! the files. The TUI maps outcomes to flash strings; the CLI maps them to
+//! stdout and exit codes.
 
-use crate::todo::{ParseError, TagError};
+use crate::todo::{ParseError, TagError, Task};
 
 /// An I/O or parse failure from a [`Store`](super::Store) operation.
 #[derive(Debug)]
@@ -64,11 +66,14 @@ pub enum Reconcile {
 pub enum CompleteOutcome {
     Completed {
         abs: usize,
+        task: Box<Task>,
     },
     /// Completed a recurring task; the successor was inserted at `next`.
     CompletedSpawned {
         abs: usize,
         next: usize,
+        task: Box<Task>,
+        successor: Box<Task>,
     },
     Uncompleted {
         abs: usize,
@@ -80,7 +85,11 @@ pub enum CompleteOutcome {
 
 #[derive(Debug)]
 pub enum PriorityOutcome {
-    Changed { abs: usize, priority: Option<char> },
+    Changed {
+        abs: usize,
+        priority: Option<char>,
+        task: Box<Task>,
+    },
     Unchanged,
     Aborted(Reconcile),
     OutOfRange,
@@ -109,7 +118,7 @@ pub enum DeleteOutcome {
 /// natural-language preview step — that lives only in the TUI.
 #[derive(Debug)]
 pub enum AddOutcome {
-    Added { abs: usize },
+    Added { abs: usize, task: Box<Task> },
     Empty,
     Aborted(Reconcile),
     Error(StoreError),
@@ -121,6 +130,7 @@ pub enum AddOutcome {
 pub enum EditOutcome {
     Saved {
         abs: usize,
+        task: Box<Task>,
     },
     Empty,
     /// `remove_term_at`: the requested term wasn't present on the line.
